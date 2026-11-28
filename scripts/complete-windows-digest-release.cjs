@@ -270,5 +270,40 @@ async function main() {
   }
   fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\nDigest signing passed: ${executables.length} application PEs, signed NSIS uninstaller and installer, ZIP and regenerated metadata. Published: ${receipt.published}; ${state.profile}/${state.version}/${state.buildNumber}.\n`);
 }
+async function recordFailure(error) {
+  const runId = String(process.env.GITHUB_RUN_ID || 'unknown');
+  const attempt = String(process.env.GITHUB_RUN_ATTEMPT || '0');
+  const errorPath = path.join(root, `digest-release-error-${runId}-${attempt}.json`);
+  let round;
+  try { round = json(statePath).round; } catch {}
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    save(errorPath, {
+      createdAt: new Date().toISOString(),
+      runId,
+      attempt,
+      sourceSha: process.env.SOURCE_SHA,
+      workflowRevision: process.env.GITHUB_SHA,
+      round,
+      message: String(error?.message || error).slice(0, 65536),
+      stack: String(error?.stack || '').slice(0, 65536),
+    });
+  } catch (writeError) {
+    console.error(`Failed to write digest error evidence: ${writeError.message}`);
+    return;
+  }
+  try {
+    await artifacts.uploadArtifact(`digest-release-error-${runId}-${attempt}`, [errorPath], root, { retentionDays: 7 });
+  } catch (uploadError) {
+    console.error(`Failed to upload digest error evidence: ${uploadError.message}`);
+  }
+}
+
 module.exports = { signRound };
-if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) {
+  main().catch(async error => {
+    console.error(error.message);
+    await recordFailure(error);
+    process.exitCode = 1;
+  });
+}
