@@ -14,7 +14,18 @@ const artifacts = new (toolRequire('@actions/artifact').DefaultArtifactClient)()
 const yaml = toolRequire('js-yaml');
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 const save = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
-const hash = (file, algorithm = 'sha256', encoding = 'hex') => crypto.createHash(algorithm).update(fs.readFileSync(file)).digest(encoding);
+const hash = (file, algorithm = 'sha256', encoding = 'hex') => {
+  const digest = crypto.createHash(algorithm);
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(8 * 1024 * 1024);
+    let read;
+    while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) digest.update(buffer.subarray(0, read));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return digest.digest(encoding);
+};
 const ensure = (ok, message) => { if (!ok) throw new Error(message); };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function run(command, args, options = {}) {
