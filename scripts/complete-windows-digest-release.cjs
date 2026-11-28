@@ -235,9 +235,13 @@ async function main() {
         && !normalized.includes('/node_modules/')
         && (file.endsWith('.exe') || file.endsWith('.zip'));
     });
-  const installers = releaseCandidates.filter(file => file.endsWith('.exe') && !file.endsWith('__uninstaller.exe'));
-  const zips = releaseCandidates.filter(file => file.endsWith('.zip'));
-  ensure(installers.length === 1 && zips.length === 1, 'Expected one NSIS installer and one ZIP: installers='
+  const productName = String(pkg.productName || '').trim();
+  ensure(productName, 'Package productName is missing');
+  const expectedInstaller = `${productName} Setup ${state.version}.exe`;
+  const expectedZip = `${productName}-${state.version}-win.zip`;
+  const installers = releaseCandidates.filter(file => path.basename(file) === expectedInstaller);
+  const zips = releaseCandidates.filter(file => path.basename(file) === expectedZip);
+  ensure(installers.length === 1 && zips.length === 1, `Expected ${expectedInstaller} and ${expectedZip}: installers=`
     + installers.map(file => path.basename(file)).join(',') + ' zips='
     + zips.map(file => path.basename(file)).join(','));
   const release = path.dirname(installers[0]);
