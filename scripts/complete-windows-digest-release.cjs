@@ -230,9 +230,11 @@ async function main() {
   ensure(hash(appUpdatePath) === appUpdateHash, 'Packaging changed the update publisher configuration');
   const release = path.dirname(unpacked);
   const files = fs.readdirSync(release).map(name => path.join(release, name)).filter(file => fs.statSync(file).isFile());
-  const installers = files.filter(file => file.endsWith('.exe'));
+  const installers = files.filter(file => file.endsWith('.exe') && !file.endsWith('__uninstaller.exe'));
   const zips = files.filter(file => file.endsWith('.zip'));
-  ensure(installers.length === 1 && zips.length === 1, 'Expected one NSIS installer and one ZIP');
+  ensure(installers.length === 1 && zips.length === 1, 'Expected one NSIS installer and one ZIP: installers='
+    + installers.map(file => path.basename(file)).join(',') + ' zips='
+    + zips.map(file => path.basename(file)).join(','));
   const zipExpectedPath = path.join(root, 'zip-expected.json');
   save(zipExpectedPath, [...signedHashes, [appUpdatePath, appUpdateHash]].map(([file, sha256]) => ({ entry: path.relative(unpacked, file).replaceAll('\\', '/'), sha256 })));
   ps('Add-Type -AssemblyName System.IO.Compression.FileSystem; $expected=Get-Content -LiteralPath $env:POC_EXPECTED -Raw | ConvertFrom-Json; $z=[IO.Compression.ZipFile]::OpenRead($env:POC_ZIP); try { foreach($record in $expected) { $entry=$z.GetEntry($record.entry); if(-not $entry){throw "Expected ZIP entry missing"}; $stream=$entry.Open(); try {$actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()} finally {$stream.Dispose()}; if($actual -cne $record.sha256){throw "ZIP entry hash mismatch"} }; Write-Output "ZIP PE and updater configuration hashes verified" } finally {$z.Dispose()}', { POC_EXPECTED: zipExpectedPath, POC_ZIP: zips[0] });
