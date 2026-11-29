@@ -90,7 +90,7 @@ async function publishSignedRelease(input) {
   const invocation = publisherInvocation(input);
   const { handoff, workRoot, releaseDir, publishWork } = input;
   const app = path.join(workRoot, 'apps/gplus-bot-desktop');
-  const { createGplusDesktopReleaseIdentity } = await import(pathToFileURL(path.join(app, 'src/updates/gplus-desktop-release-git.mjs')).href);
+  const { createGplusDesktopReleaseIdentity } = await import(pathToFileURL(path.join(app, 'src/updates/gplus-desktop-release-identity.mjs')).href);
   createGplusDesktopReleaseIdentity({ channel: handoff.channel, version: handoff.version });
   const { inspectGplusDesktopPackagedRuntime } = await import(pathToFileURL(path.join(app, 'src/updates/gplus-desktop-packaged-runtime.mjs')).href);
   const runtimeEvidence = inspectGplusDesktopPackagedRuntime({ target: handoff.target, targetRoot: workRoot, releaseDir, version: handoff.version, buildNumber: handoff.buildNumber });
