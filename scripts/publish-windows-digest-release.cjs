@@ -90,16 +90,27 @@ async function publishSignedRelease(input) {
   const invocation = publisherInvocation(input);
   const { handoff, workRoot, releaseDir, publishWork } = input;
   const app = path.join(workRoot, 'apps/gplus-bot-desktop');
+  // The publisher resolves release paths under app/.generated/<target>; the handoff
+  // stores the generated workspace at workRoot. Link the two before invoking it.
+  const generatedLink = path.join(app, '.generated', `gplus-bot-desktop-${handoff.target}`);
+  fs.mkdirSync(path.dirname(generatedLink), { recursive: true });
+  if (!fs.existsSync(generatedLink)) {
+    fs.symlinkSync(workRoot, generatedLink, process.platform === 'win32' ? 'junction' : 'dir');
+  }
+  const publisherPublishWork = path.join(app, '.publish-work', handoff.channel, handoff.target, handoff.version);
   const { createGplusDesktopReleaseIdentity } = await import(pathToFileURL(path.join(app, 'src/updates/gplus-desktop-release-identity.mjs')).href);
   createGplusDesktopReleaseIdentity({ channel: handoff.channel, version: handoff.version });
   const { inspectGplusDesktopPackagedRuntime } = await import(pathToFileURL(path.join(app, 'src/updates/gplus-desktop-packaged-runtime.mjs')).href);
   const runtimeEvidence = inspectGplusDesktopPackagedRuntime({ target: handoff.target, targetRoot: workRoot, releaseDir, version: handoff.version, buildNumber: handoff.buildNumber });
   const bash = spawnSync('bash', ['--version'], { stdio: 'ignore' });
   ensure(!bash.error && bash.status === 0, 'Publishing requires Git Bash');
-  const result = spawnSync(process.execPath, invocation.args, invocation.options);
+  const result = spawnSync(process.execPath, invocation.args, { ...invocation.options, stdio: 'pipe' });
+  if (result.stdout) process.stdout.write(result.stdout);
+  const stderr = String(result.stderr || '');
+  if (stderr) process.stderr.write(stderr);
   if (result.error) throw result.error;
-  ensure(result.status === 0, `Gplus Desktop publisher failed: exit ${result.status}`);
-  const publishResult = JSON.parse(fs.readFileSync(path.join(publishWork, 'publish-result.json'), 'utf8'));
+  ensure(result.status === 0, `Gplus Desktop publisher failed: exit ${result.status}: ${stderr.slice(-8192)}`);
+  const publishResult = JSON.parse(fs.readFileSync(path.join(publisherPublishWork, 'publish-result.json'), 'utf8'));
   validatePublishResult(handoff, publishResult, input.env);
   return { runtimeEvidence, ...publishResult };
 }
