@@ -250,12 +250,27 @@ async function main() {
   ensure(productName, 'Package productName is missing');
   const expectedInstaller = `${productName} Setup ${state.version}.exe`;
   const expectedZip = `${productName}-${state.version}-win.zip`;
-  const installers = releaseCandidates.filter(file => path.basename(file) === expectedInstaller);
-  const zips = releaseCandidates.filter(file => path.basename(file) === expectedZip);
+  let installers = releaseCandidates.filter(file => path.basename(file) === expectedInstaller);
+  let zips = releaseCandidates.filter(file => path.basename(file) === expectedZip);
   ensure(installers.length === 1 && zips.length === 1, `Expected ${expectedInstaller} and ${expectedZip}: installers=`
     + installers.map(file => path.basename(file)).join(',') + ' zips='
     + zips.map(file => path.basename(file)).join(','));
-  const release = path.dirname(installers[0]);
+  const release = path.dirname(unpacked);
+  const artifactDir = path.dirname(installers[0]);
+  if (path.resolve(artifactDir) !== path.resolve(release)) {
+    // electron-builder can place prepackaged output under dist/ while win-unpacked
+    // lives under release/. Stage the final artifacts next to win-unpacked so the
+    // publisher can inspect the complete release tree from one directory.
+    const blockmap = installers[0] + '.blockmap';
+    const latest = path.join(artifactDir, 'latest.yml');
+    for (const file of [...installers, ...zips, blockmap, latest]) {
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+        fs.copyFileSync(file, path.join(release, path.basename(file)));
+      }
+    }
+    installers = installers.map(file => path.join(release, path.basename(file)));
+    zips = zips.map(file => path.join(release, path.basename(file)));
+  }
   const zipExpectedPath = path.join(root, 'zip-expected.json');
   save(zipExpectedPath, [...signedHashes, [appUpdatePath, appUpdateHash]].map(([file, sha256]) => ({ entry: path.relative(unpacked, file).replaceAll('\\', '/'), sha256 })));
   ps('Add-Type -AssemblyName System.IO.Compression.FileSystem; $expected=Get-Content -LiteralPath $env:POC_EXPECTED -Raw | ConvertFrom-Json; $z=[IO.Compression.ZipFile]::OpenRead($env:POC_ZIP); try { foreach($record in $expected) { $entry=$z.GetEntry($record.entry); if(-not $entry){throw "Expected ZIP entry missing"}; $stream=$entry.Open(); try {$actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()} finally {$stream.Dispose()}; if($actual -cne $record.sha256){throw "ZIP entry hash mismatch"} }; Write-Output "ZIP PE and updater configuration hashes verified" } finally {$z.Dispose()}', { POC_EXPECTED: zipExpectedPath, POC_ZIP: zips[0] });
