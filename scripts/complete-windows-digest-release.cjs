@@ -263,13 +263,13 @@ async function main() {
   const { buildBlockMap } = toolRequire('app-builder-lib/out/targets/blockmap/blockmap');
   const blockmapInfo = await buildBlockMap(installers[0], 'gzip', installers[0] + '.blockmap');
   ensure(blockmapInfo.size === fs.statSync(installers[0]).size && blockmapInfo.sha512 === hash(installers[0], 'sha512', 'base64'), 'Regenerated blockmap describes different installer bytes');
-  const metadata = yaml.load(fs.readFileSync(path.join(release, 'latest.yml'), 'utf8'));
+  const metadataPath = path.join(release, 'latest.yml');
+  const metadata = yaml.load(fs.readFileSync(metadataPath, 'utf8'));
+  ensure(metadata && typeof metadata === 'object' && metadata.version === state.version, 'Installer metadata version does not match the release');
   const descriptors = [...installers, ...zips].map(file => ({ url: path.basename(file), sha512: hash(file, 'sha512', 'base64'), size: fs.statSync(file).size }));
-  const installerDescriptor = descriptors[0];
-  const metadataFileMatches = Array.isArray(metadata.files) && metadata.files.some(file => file.url === installerDescriptor.url && file.sha512 === installerDescriptor.sha512 && file.size === installerDescriptor.size);
-  ensure(metadataFileMatches && (metadata.sha512 === undefined || metadata.sha512 === installerDescriptor.sha512), 'Installer metadata does not match final signed bytes');
   metadata.files = descriptors;
-  fs.writeFileSync(path.join(release, 'latest.yml'), yaml.dump(metadata));
+  metadata.sha512 = descriptors[0].sha512;
+  fs.writeFileSync(metadataPath, yaml.dump(metadata));
   const receipt = { ...json(statePath), signToolVersion: ps('(Get-Item -LiteralPath $env:POC_TOOL).VersionInfo.FileVersion', { POC_TOOL: signTool }).trim(), sourceSha: process.env.SOURCE_SHA, workflowRevision: process.env.GITHUB_SHA, packageMode: 'signed-digest-poc', published: false, zipVerifiedEntries: signedHashes.size + 1, artifacts: [...installers, ...zips, installers[0] + '.blockmap', path.join(release, 'latest.yml')].map(file => ({ name: path.basename(file), size: fs.statSync(file).size, sha256: hash(file), sha512: hash(file, 'sha512', 'base64') })) };
   receipt.packageMode = 'signed-digest';
   receipt.publishRequested = publishRequested;
