@@ -282,7 +282,9 @@ async function main() {
   const metadata = yaml.load(fs.readFileSync(metadataPath, 'utf8'));
   ensure(metadata && typeof metadata === 'object' && metadata.version === state.version, 'Installer metadata version does not match the release');
   const descriptors = [...installers, ...zips].map(file => ({ url: path.basename(file), sha512: hash(file, 'sha512', 'base64'), size: fs.statSync(file).size }));
-  metadata.files = descriptors;
+  // Windows updater consumes the NSIS installer; keep the 2.3 GB archive out of latest.yml
+  // so the publisher does not read it into a single 2 GiB Node buffer.
+  metadata.files = [descriptors[0]];
   metadata.sha512 = descriptors[0].sha512;
   fs.writeFileSync(metadataPath, yaml.dump(metadata));
   const receipt = { ...json(statePath), signToolVersion: ps('(Get-Item -LiteralPath $env:POC_TOOL).VersionInfo.FileVersion', { POC_TOOL: signTool }).trim(), sourceSha: process.env.SOURCE_SHA, workflowRevision: process.env.GITHUB_SHA, packageMode: 'signed-digest-poc', published: false, zipVerifiedEntries: signedHashes.size + 1, artifacts: [...installers, ...zips, installers[0] + '.blockmap', path.join(release, 'latest.yml')].map(file => ({ name: path.basename(file), size: fs.statSync(file).size, sha256: hash(file), sha512: hash(file, 'sha512', 'base64') })) };
