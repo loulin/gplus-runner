@@ -257,6 +257,11 @@ async function main() {
     + zips.map(file => path.basename(file)).join(','));
   const release = path.dirname(unpacked);
   const artifactDir = path.dirname(installers[0]);
+  const oldBlockmap = installers[0] + '.blockmap';
+  const safeArtifactPath = file => path.join(path.dirname(file), path.basename(file).replaceAll(' ', '-'));
+  installers = installers.map(file => { const target = safeArtifactPath(file); if (target !== file) fs.renameSync(file, target); return target; });
+  zips = zips.map(file => { const target = safeArtifactPath(file); if (target !== file) fs.renameSync(file, target); return target; });
+  if (fs.existsSync(oldBlockmap)) { const target = installers[0] + '.blockmap'; if (target !== oldBlockmap) fs.renameSync(oldBlockmap, target); }
   if (path.resolve(artifactDir) !== path.resolve(release)) {
     // electron-builder can place prepackaged output under dist/ while win-unpacked
     // lives under release/. Stage the final artifacts next to win-unpacked so the
