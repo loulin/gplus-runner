@@ -8,7 +8,7 @@ on:
         required: true
         default: gplus-bot-desktop
         type: choice
-        options: [gplus-bot-desktop, libre-reader]
+        options: [gplus-bot-desktop]
       profile:
         description: Release profile
         required: true
@@ -20,29 +20,12 @@ on:
         required: true
         default: win-x64
         type: choice
-        options: [win-x64, win-arm64, win-ia32]
+        options: [win-x64]
       source_ref:
         description: Branch, tag, or full commit SHA in loulin/gplus
         required: true
         default: develop
         type: string
-      handoff_encryption:
-        description: Protect the handoff with age or upload a short-lived plaintext ZIP
-        required: true
-        default: age
-        type: choice
-        options: [age, none]
-      delivery_mode:
-        description: Sign and package through digest exchange, or build a full handoff
-        required: true
-        default: digest
-        type: choice
-        options: [handoff, digest]
-      hosted_signing:
-        description: Sign digests on this hosted runner with SimplySign instead of a separate signing host
-        required: true
-        default: false
-        type: boolean
       publish:
         description: Publish verified signed artifacts to the selected environment
         required: true
@@ -66,7 +49,7 @@ jobs:
     name: Build, sign and optionally publish Windows Desktop
     runs-on: windows-latest
     environment: ${{ inputs.profile }}
-    timeout-minutes: 360
+    timeout-minutes: 180
     env:
       CI: 'true'
       COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
@@ -74,11 +57,12 @@ jobs:
       PROFILE: ${{ inputs.profile }}
       TARGET: ${{ inputs.target }}
       SOURCE_REF: ${{ inputs.source_ref }}
-      HANDOFF_ENCRYPTION: ${{ inputs.handoff_encryption }}
-      DELIVERY_MODE: ${{ inputs.delivery_mode }}
-      HOSTED_SIGNING: ${{ inputs.hosted_signing }}
       PUBLISH_RELEASE: ${{ inputs.publish }}
       PROMOTE_RELEASE: ${{ inputs.promote }}
+      GPLUS_DESKTOP_RELEASE_CACHE_ROOT: C:/gpr
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: protocol.file.allow
+      GIT_CONFIG_VALUE_0: always
     steps:
       - name: Checkout runner repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,10 +72,23 @@ jobs:
       - name: Validate release operation
         shell: pwsh
         run: |
-          if ($env:PUBLISH_RELEASE -eq 'true' -and $env:DELIVERY_MODE -ne 'digest') { throw 'publish requires digest delivery mode' }
-          if ($env:PROMOTE_RELEASE -eq 'true' -and $env:PUBLISH_RELEASE -ne 'true') { throw 'promote requires publish' }
-          if ($env:DELIVERY_MODE -eq 'digest' -and ($env:APPLICATION -ne 'gplus-bot-desktop' -or $env:TARGET -ne 'win-x64')) { throw 'Digest signing supports Gplus Bot Desktop win-x64' }
-          if ($env:HOSTED_SIGNING -eq 'true' -and $env:DELIVERY_MODE -ne 'digest') { throw 'hosted signing requires digest delivery mode' }
+          if ($env:TARGET -ne 'win-x64') { throw "Unsupported target: $env:TARGET" }
+          if ($env:PROMOTE_RELEASE -eq 'true' -and $env:PUBLISH_RELEASE -ne 'true') {
+            throw 'promote requires publish'
+          }
+          $ref = $env:SOURCE_REF.Trim()
+          $releaseTag = '^gplus-bot-desktop-v\d+\.\d+\.\d+(?:-(?:staging|rc)\.[1-9]\d*)?$'
+          $stableTag = '^gplus-bot-desktop-v\d+\.\d+\.\d+$'
+          if ($env:PROFILE -eq 'production') {
+            if ($env:PUBLISH_RELEASE -eq 'true' -and $ref -notmatch $stableTag) {
+              throw 'production publish requires a canonical stable gplus-bot-desktop-v<ver> tag'
+            }
+            if ($ref -ne 'master' -and $ref -notmatch $stableTag) {
+              throw 'production source_ref must be master or a canonical stable release tag'
+            }
+          } elseif ($env:PUBLISH_RELEASE -eq 'true' -and $ref -notmatch $releaseTag) {
+            throw "staging publish requires a canonical gplus-bot-desktop tag as source_ref: $ref"
+          }
 
       - name: Create read-only source token
         id: source-token
@@ -110,9 +107,9 @@ jobs:
           SOURCE_TOKEN: ${{ steps.source-token.outputs.token }}
         run: |
           $ref = $env:SOURCE_REF.Trim()
-          if ([string]::IsNullOrWhiteSpace($ref) -or $ref.Contains("`r") -or $ref.Contains("`n")) { throw 'source_ref must be a non-empty single-line value' }
-          $releaseTag = '^(?:gplus-bot-desktop|libre-reader)-v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$'
-          if ($env:PROFILE -eq 'production' -and $ref -ne 'master' -and $ref -notmatch '^[0-9a-fA-F]{40}$' -and $ref -notmatch $releaseTag) { throw 'production source_ref must be master, a full SHA, or a canonical application release tag' }
+          if ([string]::IsNullOrWhiteSpace($ref) -or $ref.Contains("`r") -or $ref.Contains("`n")) {
+            throw 'source_ref must be a non-empty single-line value'
+          }
           $encoded = [uri]::EscapeDataString($ref)
           $headers = @{ Authorization = "Bearer $env:SOURCE_TOKEN"; Accept = 'application/vnd.github+json' }
           $commit = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/loulin/gplus/commits/$encoded"
@@ -128,17 +125,11 @@ jobs:
           ref: ${{ steps.source.outputs.source_sha }}
           token: ${{ steps.source-token.outputs.token }}
           path: source
-          # Application adapters verify annotated release tags and their peeled
-          # commits during production preparation, so tags must be available
-          # even though the checkout itself is pinned to the resolved SHA.
           fetch-depth: 0
-          # Initialize Hermes in a separate retrying step below so public
-          # GitHub rate limits cannot abort the private source checkout.
           submodules: false
-          persist-credentials: false
+          persist-credentials: ${{ inputs.publish }}
 
       - name: Initialize Hermes submodule with retry
-        if: inputs.application == 'gplus-bot-desktop'
         working-directory: source
         shell: pwsh
         env:
@@ -146,7 +137,6 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           $ErrorActionPreference = 'Stop'
-          # Native Git failures must be handled by the retry loop below.
           $PSNativeCommandUseErrorActionPreference = $false
           if ([string]::IsNullOrWhiteSpace($env:HERMES_SOURCE_SSH_KEY)) {
             throw 'HERMES_SOURCE_SSH_KEY is required'
@@ -174,17 +164,12 @@ jobs:
           }
 
           & git submodule sync --recursive
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Unable to synchronize submodule configuration'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to synchronize submodule configuration' }
           $sshDir = Join-Path $env:RUNNER_TEMP 'gplus-hermes-ssh'
           $sshKeyPath = Join-Path $sshDir 'id_ed25519'
           $knownHostsPath = Join-Path $sshDir 'known_hosts'
           New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
           [IO.File]::WriteAllText($sshKeyPath, "$hermesSshKey`n", [Text.UTF8Encoding]::new($false))
-          # Hosted Windows runners can time out while probing ssh.github.com with
-          # ssh-keyscan even though the subsequent SSH connection is reachable.
-          # Pin the public host key and retain the fingerprint check below.
           $knownHostEntry = '[ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
           [IO.File]::WriteAllText($knownHostsPath, "$knownHostEntry`n")
           $hostFingerprint = (ssh-keygen.exe -lf $knownHostsPath | Select-Object -First 1).ToString().Split()[1]
@@ -194,9 +179,7 @@ jobs:
           $env:GIT_SSH_COMMAND = "ssh -i `"$sshKeyPath`" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=`"$knownHostsPath`" -o HostName=ssh.github.com -p 443"
           "GIT_SSH_COMMAND=$env:GIT_SSH_COMMAND" >> $env:GITHUB_ENV
           & git config --local "submodule.$hermesPath.url" $hermesSshUrl
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Unable to configure Hermes SSH URL'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to configure Hermes SSH URL' }
 
           for ($attempt = 1; $attempt -le 5; $attempt++) {
             if (Test-Path -LiteralPath $hermesPath) {
@@ -210,9 +193,7 @@ jobs:
                 throw "Hermes gitlink mismatch: expected $expectedCommit, got $actualCommit"
               }
               & git -C $hermesPath remote set-url origin $hermesSshUrl
-              if ($LASTEXITCODE -ne 0) {
-                throw 'Unable to persist Hermes SSH remote'
-              }
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to persist Hermes SSH remote' }
               exit 0
             }
             if ($attempt -eq 5) {
@@ -227,11 +208,14 @@ jobs:
         shell: pwsh
         run: |
           $nodeArch = (node -p 'process.arch').Trim()
-          $expected = @{ 'win-x64' = 'x64'; 'win-arm64' = 'arm64'; 'win-ia32' = 'ia32' }[$env:TARGET]
-          if (-not $expected) { throw "Unsupported target: $env:TARGET" }
-          if ($env:TARGET -ne 'win-x64') { throw "No matching hosted Windows runner is configured for $env:TARGET; refusing cross-build" }
-          if ($nodeArch -ne $expected) { throw "Target $env:TARGET requires $expected Node, got $nodeArch" }
+          if ($env:TARGET -ne 'win-x64') { throw "Unsupported target: $env:TARGET" }
+          if ($nodeArch -ne 'x64') { throw "Target win-x64 requires x64 Node, got $nodeArch" }
           "SOURCE_SHA=${{ steps.source.outputs.source_sha }}" >> $env:GITHUB_ENV
+          $gitBash = Join-Path $env:ProgramFiles 'Git/bin'
+          if (-not (Test-Path (Join-Path $gitBash 'bash.exe'))) {
+            throw 'Git Bash is required on Windows runner'
+          }
+          $gitBash >> $env:GITHUB_PATH
 
       - name: Configure build caches
         shell: pwsh
@@ -252,7 +236,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-npm-cache
-          key: gplus-runner-npm-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/gplus-bot-desktop/src/overlay/package-rewrite.mjs', 'source/apps/libre-reader/pnpm-lock.yaml') }}
+          key: gplus-runner-npm-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/gplus-bot-desktop/src/overlay/package-rewrite.mjs') }}
           restore-keys: |
             gplus-runner-npm-${{ runner.os }}-${{ inputs.application }}-
             gplus-runner-npm-${{ runner.os }}-
@@ -270,7 +254,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-electron-cache
-          key: gplus-runner-electron-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/libre-reader/package.json') }}
+          key: gplus-runner-electron-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json') }}
           restore-keys: |
             gplus-runner-electron-${{ runner.os }}-${{ inputs.application }}-
             gplus-runner-electron-${{ runner.os }}-
@@ -279,7 +263,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-electron-builder-cache
-          key: gplus-runner-electron-builder-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/libre-reader/package.json') }}
+          key: gplus-runner-electron-builder-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json') }}
           restore-keys: |
             gplus-runner-electron-builder-${{ runner.os }}-${{ inputs.application }}-
             gplus-runner-electron-builder-${{ runner.os }}-
@@ -335,7 +319,6 @@ jobs:
           & $uvPath --version
 
       - name: Fetch locked Hermes release tag
-        if: inputs.application == 'gplus-bot-desktop'
         shell: pwsh
         working-directory: source
         run: |
@@ -355,117 +338,33 @@ jobs:
             throw "Hermes tag identity does not match source lock: $tag"
           }
 
-      - name: Setup age
-        if: inputs.delivery_mode == 'handoff' && inputs.handoff_encryption == 'age'
-        id: age
-        shell: pwsh
-        env:
-          AGE_VERSION: '1.2.1'
-          AGE_ARCHIVE_SHA256: 46db0db71f146061f7c8fffa912cb806aef1bc8450e27a3abc1744f0591b89fb
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP "age-v$env:AGE_VERSION-windows-amd64.zip"
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/FiloSottile/age/releases/download/v$env:AGE_VERSION/age-v$env:AGE_VERSION-windows-amd64.zip" -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:AGE_ARCHIVE_SHA256) { throw 'age archive SHA-256 mismatch' }
-          $root = Join-Path $env:RUNNER_TEMP "age-v$env:AGE_VERSION-windows-amd64"
-          Expand-Archive $archive $root -Force
-          $agePath = Join-Path $root 'age/age.exe'
-          if (-not (Test-Path $agePath -PathType Leaf)) { throw 'age executable is missing' }
-          "GPLUS_AGE_PATH=$agePath" >> $env:GITHUB_ENV
-          "GPLUS_AGE_VERSION=$env:AGE_VERSION" >> $env:GITHUB_ENV
-
       - name: Install filtered dependencies
         shell: pwsh
         working-directory: source
         run: |
           corepack enable
-          if ($env:APPLICATION -eq 'gplus-bot-desktop') {
-            corepack pnpm install --filter 'gplus-bot-desktop...' --recursive --frozen-lockfile --ignore-scripts --prefer-offline
-          } else {
-            corepack pnpm install --filter 'libre-reader...' --recursive --frozen-lockfile --ignore-scripts --prefer-offline
-          }
+          corepack pnpm install --filter 'gplus-bot-desktop...' --recursive --frozen-lockfile --ignore-scripts --prefer-offline
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
 
       - name: Prepare Windows publishing tools
-        if: inputs.delivery_mode == 'digest' && inputs.publish
+        if: inputs.publish
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $archive = Join-Path $env:RUNNER_TEMP 'qshell-v2.17.0-windows-amd64.zip'
           Invoke-WebRequest -Uri 'https://github.com/qiniu/qshell/releases/download/v2.17.0/qshell-v2.17.0-windows-amd64.zip' -OutFile $archive
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'aff57fb6de775c751a5da22a869502ab423212b5229faa0c68250c60bed06ac9') { throw 'Windows qshell archive SHA-256 mismatch' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'aff57fb6de775c751a5da22a869502ab423212b5229faa0c68250c60bed06ac9') {
+            throw 'Windows qshell archive SHA-256 mismatch'
+          }
           $toolDir = Join-Path $env:RUNNER_TEMP 'windows-publish-tools'
           Expand-Archive -LiteralPath $archive -DestinationPath $toolDir
           $tool = @(Get-ChildItem -LiteralPath $toolDir -Recurse -File -Filter qshell.exe)
           if ($tool.Count -ne 1) { throw 'Expected one Windows qshell executable' }
           $tool[0].DirectoryName >> $env:GITHUB_PATH
-          $gitBash = Join-Path $env:ProgramFiles 'Git/bin'
-          if (-not (Test-Path (Join-Path $gitBash 'bash.exe'))) { throw 'Git Bash is required for publishing' }
-          $gitBash >> $env:GITHUB_PATH
           & $tool[0].FullName version
           if ($LASTEXITCODE -ne 0) { throw 'Windows qshell preflight failed' }
 
-      - name: Prepare application handoff
-        shell: pwsh
-        working-directory: source
-        run: |
-          $output = Join-Path $pwd.Path '.windows-handoff'
-          $package = if ($env:APPLICATION -eq 'gplus-bot-desktop') { 'gplus-bot-desktop' } else { 'libre-reader' }
-          corepack pnpm --filter $package run release:prepare-handoff --profile $env:PROFILE --target $env:TARGET --source-ref $env:SOURCE_REF --source-sha $env:SOURCE_SHA --workflow-run-id $env:GITHUB_RUN_ID --output $output
-
-      - name: Package handoff
-        if: inputs.delivery_mode == 'handoff'
-        shell: pwsh
-        id: package
-        env:
-          AGE_RECIPIENT: ${{ vars.GPLUS_DESKTOP_ARTIFACT_AGE_RECIPIENT_STAGING }}
-        run: |
-          $output = @{
-            HandoffDirectory = "$pwd/source/.windows-handoff"
-            OutputDirectory = "$pwd/handoff-output"
-            Mode = $env:HANDOFF_ENCRYPTION
-          }
-          if ($env:HANDOFF_ENCRYPTION -eq 'age') {
-            if ($env:PROFILE -eq 'production') { $env:AGE_RECIPIENT = '${{ vars.GPLUS_DESKTOP_ARTIFACT_AGE_RECIPIENT_PRODUCTION }}' }
-            if ($env:AGE_RECIPIENT -notmatch '^age1[a-z0-9]+$') { throw 'Missing age recipient for selected profile' }
-            $output.AgePath = $env:GPLUS_AGE_PATH
-            $output.Recipient = $env:AGE_RECIPIENT
-            $output.AgeVersion = $env:GPLUS_AGE_VERSION
-          }
-          & "$pwd/scripts/package-windows-handoff.ps1" @output
-          $handoffFile = @(Get-ChildItem -LiteralPath "$pwd/handoff-output" -File | Where-Object { $_.Name -ne 'ciphertext-manifest.json' })
-          if ($handoffFile.Count -ne 1) { throw "Expected exactly one handoff payload file, found $($handoffFile.Count)" }
-          "HANDOFF_FILE=$($handoffFile[0].Name)" >> $env:GITHUB_OUTPUT
-
-      - name: Upload handoff artifact
-        if: inputs.delivery_mode == 'handoff'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ inputs.application }}-${{ inputs.profile }}-${{ inputs.target }}-handoff-${{ github.run_id }}
-          path: |
-            handoff-output/${{ steps.package.outputs.HANDOFF_FILE }}
-            handoff-output/ciphertext-manifest.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: ${{ inputs.handoff_encryption == 'none' && 1 || 7 }}
-
-      - name: Write build summary
-        if: inputs.delivery_mode == 'handoff'
-        shell: pwsh
-        run: |
-          $manifest = Get-Content -Raw "$pwd/handoff-output/ciphertext-manifest.json" | ConvertFrom-Json
-          $digest = if ($manifest.ciphertext) { $manifest.ciphertext.sha256 } else { $manifest.archive.sha256 }
-          $file = if ($manifest.ciphertext) { $manifest.ciphertext.name } else { $manifest.archive.name }
-          $retention = if ($env:HANDOFF_ENCRYPTION -eq 'none') { '1 day (minimum GitHub Artifact retention)' } else { '7 days' }
-          @('### Windows Desktop handoff', '', "- Application: $env:APPLICATION", "- Profile/target: $env:PROFILE / $env:TARGET", "- Source: $env:SOURCE_SHA ($env:SOURCE_REF)", "- Version/build: $($manifest.version) / $($manifest.buildNumber)", "- Mode: $($manifest.handoffEncryption)", "- Artifact: $env:APPLICATION-$env:PROFILE-$env:TARGET-handoff-$env:GITHUB_RUN_ID", "- File: $file", "- SHA-256: $digest", "- Retention: $retention") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-
-      - name: Prepare digest signing tools
-        if: inputs.delivery_mode == 'digest'
-        shell: pwsh
-        run: |
-          npm install --prefix "$env:RUNNER_TEMP/digest-poc-tools" --no-save --ignore-scripts @actions/artifact@2.3.2 js-yaml@4.1.0 electron-builder@26.15.6
-          if ($LASTEXITCODE -ne 0) { throw 'Digest signing tool installation failed' }
-
-      - name: Install SimplySign and connect on the hosted runner
-        if: inputs.delivery_mode == 'digest' && inputs.hosted_signing
+      - name: Install SimplySign and connect
         shell: pwsh
         env:
           SIMPLYSIGN_ACCOUNT: ${{ secrets.SIMPLYSIGN_ACCOUNT }}
@@ -492,38 +391,226 @@ jobs:
             Start-Sleep -Seconds 10
           }
           if (-not $connected) { throw 'SimplySign login failed after 3 attempts' }
+          $expectedThumbprint = '3CED6633E1492ADC8CE396489C29A50062B15128'
           $deadline = (Get-Date).AddMinutes(2)
           $cert = $null
           while ((Get-Date) -lt $deadline) {
             $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue |
-              Where-Object { $_.HasPrivateKey -and $_.Thumbprint -eq '3CED6633E1492ADC8CE396489C29A50062B15128' } |
+              Where-Object { $_.HasPrivateKey -and $_.Thumbprint -eq $expectedThumbprint } |
               Select-Object -First 1
             if ($cert) { break }
             Start-Sleep -Seconds 5
           }
           if (-not $cert) { throw 'SimplySign certificate with private key is unavailable' }
+          $subjectName = $cert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false).Trim()
+          if ([string]::IsNullOrWhiteSpace($subjectName)) { throw 'Certificate SimpleName subject is empty' }
+          $publicCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path 'scripts/certum-code-signing-public.pem').Path)
+          $publicSubject = $publicCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false).Trim()
+          if ($publicCert.Thumbprint -ne $expectedThumbprint -or $subjectName -ne $publicSubject) {
+            throw 'Certificate mismatch against scripts/certum-code-signing-public.pem'
+          }
+          "WIN_CSC_SUBJECT_NAME=$subjectName" >> $env:GITHUB_ENV
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin" -Filter signtool.exe -Recurse -File |
             Where-Object { $_.Directory.Name -eq 'x64' } |
             Sort-Object FullName -Descending |
             Select-Object -First 1
           if (-not $signtool) { throw 'SignTool x64 is missing from Windows Kits' }
+          "GPLUS_DESKTOP_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "GPLUS_WINDOWS_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          $signtool.DirectoryName >> $env:GITHUB_PATH
+          $env:WIN_CSC_SUBJECT_NAME = $subjectName
+          $env:GPLUS_DESKTOP_SIGNTOOL = $signtool.FullName
+          $env:GPLUS_WINDOWS_SIGNTOOL = $signtool.FullName
+          Push-Location source
+          try {
+            $closureOutput = & node -e "const { verifyWindowsSigningClosure } = require('./scripts/lib/electron-windows-signing.js'); console.log(verifyWindowsSigningClosure({ subject: process.env.WIN_CSC_SUBJECT_NAME, signtool: process.env.GPLUS_DESKTOP_SIGNTOOL }));"
+            if ($LASTEXITCODE -ne 0) { throw "SimplySign signing closure failed with exit code $LASTEXITCODE" }
+            Write-Host "SimplySign certificate verified: $closureOutput (signtool: $($signtool.FullName))"
+          } finally {
+            Pop-Location
+          }
 
-      - name: Complete digest signing and selected release operation
-        if: inputs.delivery_mode == 'digest'
-        uses: ./.github/actions/digest-release
+      - name: Build, sign and verify (or publish) Windows Desktop
+        id: build_desktop
+        shell: pwsh
         env:
-          GPLUS_LOCAL_SIMPLESIGN: ${{ inputs.hosted_signing }}
-          GPLUS_WINDOWS_CERT_THUMBPRINT: 3CED6633E1492ADC8CE396489C29A50062B15128
-          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
-          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          SIMPLYSIGN_ACCOUNT: ${{ secrets.SIMPLYSIGN_ACCOUNT }}
+          SIMPLYSIGN_TOTP_URI: ${{ secrets.SIMPLYSIGN_TOTP_URI }}
+          SIMPLYSIGN_TOTP_SECRET: ${{ secrets.SIMPLYSIGN_TOTP_SECRET }}
+          SIMPLYSIGN_TOTP_ALGORITHM: ${{ secrets.SIMPLYSIGN_TOTP_ALGORITHM }}
+          SIMPLYSIGN_TOTP_DIGITS: ${{ secrets.SIMPLYSIGN_TOTP_DIGITS }}
+          SIMPLYSIGN_TOTP_PERIOD: ${{ secrets.SIMPLYSIGN_TOTP_PERIOD }}
+          QINIU_ACCESS_KEY: ${{ inputs.publish && secrets.QINIU_ACCESS_KEY || '' }}
+          QINIU_SECRET_KEY: ${{ inputs.publish && secrets.QINIU_SECRET_KEY || '' }}
           RELEASE_TOKEN: ${{ inputs.publish && secrets.RELEASE_TOKEN || '' }}
-          GPLUS_DESKTOP_CREDENTIALS_ACTIVE: '1'
+          GPLUS_DESKTOP_CREDENTIALS_ACTIVE: ${{ inputs.publish && '1' || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runnerRoot = (Resolve-Path '.').Path
+          $sourceRoot = (Resolve-Path 'source').Path
+          $keepaliveScript = Join-Path $env:RUNNER_TEMP 'simplysign-keepalive.ps1'
+          @"
+          `$ErrorActionPreference = 'Continue'
+          while (`$true) {
+            Start-Sleep -Seconds 240
+            node "$sourceRoot\scripts\dev\connect-simplysign.mjs" --user "`$env:SIMPLYSIGN_ACCOUNT" *> `$null
+          }
+          "@ | Set-Content -LiteralPath $keepaliveScript -Encoding utf8
+          $keepaliveProc = Start-Process -FilePath pwsh -ArgumentList @('-NoProfile', '-File', $keepaliveScript) -PassThru -WindowStyle Hidden
+          $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+          try {
+            Push-Location $sourceRoot
+            try {
+              if ($env:PUBLISH_RELEASE -eq 'true') {
+                $env:GPLUS_DESKTOP_SOURCE_REPO_ROOT = $sourceRoot
+                $tag = $env:SOURCE_REF.Trim()
+                $version = $tag -replace '^gplus-bot-desktop-v', ''
+                $releaseArgs = @('--dir', 'apps/gplus-bot-desktop', 'release:local', '--tag', $tag, '--target', $env:TARGET, '--provider', 'qiniu')
+                if ($env:PROMOTE_RELEASE -eq 'true') {
+                  $releaseArgs += @('--promote', '--confirm', "${version}:$($env:TARGET)")
+                }
+                & corepack pnpm @releaseArgs
+                if ($LASTEXITCODE -ne 0) { throw "release:local failed with exit code $LASTEXITCODE" }
+                if ($env:PROMOTE_RELEASE -eq 'true') {
+                  & corepack pnpm --dir apps/gplus-bot-desktop release:verify --tag $tag --target $env:TARGET
+                  if ($LASTEXITCODE -ne 0) { throw "release:verify failed with exit code $LASTEXITCODE" }
+                }
+              } else {
+                $channel = if ($env:PROFILE -eq 'production') { 'prod' } else { 'staging' }
+                $baseUrl = if ($channel -eq 'prod') { 'https://assets.ourdrs.com/apps/gplus-bot-desktop' } else { 'https://assets.imedpower.com/apps/gplus-bot-desktop' }
+                $apiBaseUrl = if ($channel -eq 'prod') { 'https://ptt.plus' } else { 'https://gplus.staging.imedpower.com' }
+                & node apps/gplus-bot-desktop/scripts/run-desktop-release-target.mjs $env:TARGET `
+                  --channel $channel `
+                  --base-url $baseUrl `
+                  --api-base-url $apiBaseUrl
+                if ($LASTEXITCODE -ne 0) { throw "run-desktop-release-target failed with exit code $LASTEXITCODE" }
 
-      - name: Remove plaintext handoff
+                $verifyScript = Join-Path $env:RUNNER_TEMP 'verify-signed-build.mjs'
+                @'
+          import { execFileSync } from 'node:child_process';
+          import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+          import path from 'node:path';
+          import { createRequire } from 'node:module';
+          import { GPLUS_WINDOWS_UNSIGNED_RESOURCE_DIRECTORIES } from './apps/gplus-bot-desktop/src/updates/gplus-desktop-windows-signing-scope.mjs';
+
+          const require = createRequire(import.meta.url);
+          const { createWindowsSignatureVerificationScript } = require('./scripts/lib/electron-windows-signing.js');
+
+          function dirSizeAndTopSubdirs(rootDir) {
+            let totalBytes = 0;
+            let files = 0;
+            const walk = (dir) => {
+              for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.isFile()) { totalBytes += statSync(full).size; files += 1; }
+              }
+            };
+            walk(rootDir);
+            return { totalBytes, files };
+          }
+
+          const generatedRoot = path.resolve('apps/gplus-bot-desktop/.generated/gplus-bot-desktop-win-x64');
+          const overlay = JSON.parse(readFileSync(path.join(generatedRoot, 'gplus-overlay.json'), 'utf8'));
+          const releaseDir = path.join(generatedRoot, 'apps/desktop/release');
+          const unpackedDir = path.join(releaseDir, 'win-unpacked');
+          const payloadDir = path.join(generatedRoot, 'apps/desktop/build/agent-payload');
+          const toolsDir = path.join(payloadDir, 'tools');
+          const expectedExe = `${overlay.productName}.exe`;
+          const files = readdirSync(releaseDir);
+          const installerName = files.find((f) => f.endsWith('.exe') && !f.includes('blockmap') && f !== 'Uninstall.exe');
+          const zipName = files.find((f) => f.endsWith('.zip'));
+          if (!installerName || !zipName) {
+            throw new Error(`Missing Windows installer or ZIP in ${releaseDir}: ${files.join(', ')}`);
+          }
+          const installerPath = path.join(releaseDir, installerName);
+          const zipPath = path.join(releaseDir, zipName);
+          const verificationScript = createWindowsSignatureVerificationScript({
+            expectedSubject: process.env.WIN_CSC_SUBJECT_NAME,
+            artifactPaths: [installerPath],
+            directoryPaths: [unpackedDir],
+            archives: [{ path: zipPath, expectedExecutableName: expectedExe }],
+            unsignedResourceDirectories: GPLUS_WINDOWS_UNSIGNED_RESOURCE_DIRECTORIES,
+            temporaryPrefix: 'gplus-desktop-signature-',
+          });
+          execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', verificationScript], {
+            stdio: 'inherit',
+            windowsHide: true,
+          });
+          const payloadStats = dirSizeAndTopSubdirs(payloadDir);
+          const payloadToolEntries = readdirSync(toolsDir, { withFileTypes: true })
+            .filter((e) => e.isDirectory())
+            .map((e) => e.name)
+            .sort();
+          const metrics = {
+            installerName,
+            installerBytes: statSync(installerPath).size,
+            zipName,
+            zipBytes: statSync(zipPath).size,
+            agentPayloadBytes: payloadStats.totalBytes,
+            agentPayloadFiles: payloadStats.files,
+            payloadTools: payloadToolEntries,
+            expectedExecutable: expectedExe,
+            unsignedResourceDirectories: GPLUS_WINDOWS_UNSIGNED_RESOURCE_DIRECTORIES,
+            authenticodeVerified: true,
+          };
+          const outPath = path.join(process.env.RUNNER_TEMP, 'windows-build-metrics.json');
+          writeFileSync(outPath, `${JSON.stringify(metrics, null, 2)}\n`, 'utf8');
+          console.log(JSON.stringify(metrics, null, 2));
+          '@ | Set-Content -LiteralPath $verifyScript -Encoding utf8
+                & node $verifyScript
+                if ($LASTEXITCODE -ne 0) { throw "Signed build verification failed with exit code $LASTEXITCODE" }
+              }
+            } finally {
+              Pop-Location
+            }
+          } finally {
+            $stopwatch.Stop()
+            "BUILD_SECONDS=$([math]::Round($stopwatch.Elapsed.TotalSeconds, 1))" >> $env:GITHUB_ENV
+            if ($keepaliveProc -and -not $keepaliveProc.HasExited) {
+              Stop-Process -Id $keepaliveProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $keepaliveScript -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Write build summary and metrics
+        if: always() && steps.build_desktop.outcome != 'skipped'
+        shell: pwsh
+        run: |
+          $lines = @(
+            '### Windows Desktop Direct Build',
+            '',
+            "- Profile/target: $env:PROFILE / $env:TARGET",
+            "- Source: $env:SOURCE_SHA ($env:SOURCE_REF)",
+            "- Publish: $env:PUBLISH_RELEASE (promote: $env:PROMOTE_RELEASE)",
+            "- Build+sign duration: ${env:BUILD_SECONDS}s"
+          )
+          $metricsPath = Join-Path $env:RUNNER_TEMP 'windows-build-metrics.json'
+          if (Test-Path -LiteralPath $metricsPath) {
+            $m = Get-Content -Raw $metricsPath | ConvertFrom-Json
+            $lines += @(
+              "- Installer: $($m.installerName) ($([math]::Round($m.installerBytes / 1MB, 1)) MiB)",
+              "- ZIP: $($m.zipName) ($([math]::Round($m.zipBytes / 1MB, 1)) MiB)",
+              "- agent-payload: $([math]::Round($m.agentPayloadBytes / 1MB, 1)) MiB ($($m.agentPayloadFiles) files)",
+              "- Payload tools: $($m.payloadTools -join ', ')",
+              "- Authenticode verified: $($m.authenticodeVerified)"
+            )
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload build metrics artifact
+        if: always() && (steps.build_desktop.outcome == 'success' || steps.build_desktop.outcome == 'failure')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-direct-build-metrics-${{ github.run_id }}
+          path: ${{ runner.temp }}/windows-build-metrics.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Cleanup sensitive temporary files
         if: always()
         shell: pwsh
         run: |
-          if (Test-Path "$pwd/source/.windows-handoff") { Remove-Item "$pwd/source/.windows-handoff" -Recurse -Force }
           $sshDir = Join-Path $env:RUNNER_TEMP 'gplus-hermes-ssh'
           if (Test-Path -LiteralPath $sshDir) { Remove-Item -LiteralPath $sshDir -Recurse -Force }
 
@@ -532,7 +619,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-npm-cache
-          key: gplus-runner-npm-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/gplus-bot-desktop/src/overlay/package-rewrite.mjs', 'source/apps/libre-reader/pnpm-lock.yaml') }}
+          key: gplus-runner-npm-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/gplus-bot-desktop/src/overlay/package-rewrite.mjs') }}
 
       - name: Save uv download cache
         if: always()
@@ -546,11 +633,11 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-electron-cache
-          key: gplus-runner-electron-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/libre-reader/package.json') }}
+          key: gplus-runner-electron-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json') }}
 
       - name: Save Electron Builder tool cache
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gplus-electron-builder-cache
-          key: gplus-runner-electron-builder-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json', 'source/apps/libre-reader/package.json') }}
+          key: gplus-runner-electron-builder-${{ runner.os }}-${{ inputs.application }}-${{ hashFiles('source/pnpm-lock.yaml', 'source/apps/gplus-bot-desktop/vendor/hermes-source-lock.json') }}
