@@ -490,12 +490,17 @@ jobs:
                 $verifyScript = Join-Path $env:RUNNER_TEMP 'verify-signed-build.mjs'
                 @'
           import { execFileSync } from 'node:child_process';
-          import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-          import path from 'node:path';
+          import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
           import { createRequire } from 'node:module';
-          import { GPLUS_WINDOWS_UNSIGNED_RESOURCE_DIRECTORIES } from './apps/gplus-bot-desktop/src/updates/gplus-desktop-windows-signing-scope.mjs';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
 
-          const require = createRequire(import.meta.url);
+          const { GPLUS_WINDOWS_UNSIGNED_RESOURCE_DIRECTORIES } = await import(
+            pathToFileURL(
+              path.resolve('apps/gplus-bot-desktop/src/updates/gplus-desktop-windows-signing-scope.mjs'),
+            ).href
+          );
+          const require = createRequire(path.resolve('package.json'));
           const { createWindowsSignatureVerificationScript } = require('./scripts/lib/electron-windows-signing.js');
 
           function dirSizeAndTopSubdirs(rootDir) {
@@ -516,7 +521,9 @@ jobs:
           const overlay = JSON.parse(readFileSync(path.join(generatedRoot, 'gplus-overlay.json'), 'utf8'));
           const releaseDir = path.join(generatedRoot, 'apps/desktop/release');
           const unpackedDir = path.join(releaseDir, 'win-unpacked');
-          const payloadDir = path.join(generatedRoot, 'apps/desktop/build/agent-payload');
+          const buildPayloadDir = path.join(generatedRoot, 'apps/desktop/build/agent-payload');
+          const unpackedPayloadDir = path.join(unpackedDir, 'resources/agent-payload');
+          const payloadDir = existsSync(buildPayloadDir) ? buildPayloadDir : unpackedPayloadDir;
           const toolsDir = path.join(payloadDir, 'tools');
           const expectedExe = `${overlay.productName}.exe`;
           const files = readdirSync(releaseDir);
