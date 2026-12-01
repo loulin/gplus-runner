@@ -345,6 +345,8 @@ jobs:
           corepack enable
           corepack pnpm install --filter 'gplus-bot-desktop...' --recursive --frozen-lockfile --ignore-scripts --prefer-offline
           if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: $LASTEXITCODE" }
+          corepack pnpm --filter '@gplus/bot-contracts' run build
+          if ($LASTEXITCODE -ne 0) { throw "@gplus/bot-contracts build failed with exit code $LASTEXITCODE" }
 
       - name: Prepare Windows publishing tools
         if: inputs.publish
