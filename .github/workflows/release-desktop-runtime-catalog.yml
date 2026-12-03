@@ -280,11 +280,20 @@ jobs:
           enable-cache: false
 
       - name: Download runtime catalog artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: desktop-runtime-catalog-${{ inputs.catalog_version }}
-          path: tmp/runtime-catalog-artifact
-          run-id: ${{ inputs.artifact_run_id }}
+        shell: bash
+        env:
+          ARTIFACT_NAME: desktop-runtime-catalog-${{ inputs.catalog_version }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          set -euo pipefail
+          # 跨 run 的 artifact 下载统一走已认证的 gh CLI：download-artifact 在跨 run 场景
+          # 需要额外授权，gh 使用 GH_TOKEN（actions: read）即可，失败信息也更明确。
+          mkdir -p tmp/runtime-catalog-artifact
+          gh run download "$ARTIFACT_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir tmp/runtime-catalog-artifact
+          ls -la tmp/runtime-catalog-artifact
 
       - name: Verify artifact SHA256SUMS and extract catalog
         shell: bash
