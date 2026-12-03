@@ -117,8 +117,8 @@ jobs:
             PYTHON=".venv-ecos/Scripts/python.exe"
           fi
           mkdir -p dist-extra-wheels
-          uv pip install --python "$PYTHON" wheel setuptools
-          uv pip wheel --python "$PYTHON" --no-deps --wheel-dir dist-extra-wheels "ecos==2.0.14"
+          uv pip install --python "$PYTHON" pip wheel setuptools
+          "$PYTHON" -m pip wheel --no-deps --wheel-dir dist-extra-wheels "ecos==2.0.14"
           ls -la dist-extra-wheels
 
       - name: Upload extra wheels
