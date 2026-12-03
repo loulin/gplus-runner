@@ -31,7 +31,7 @@ on:
         type: choice
         options: [staging, prod]
       source_ref:
-        description: "build mode: branch, tag or full commit SHA in loulin/gplus (defaults to develop)"
+        description: "build/publish mode: branch, tag or full commit SHA in loulin/gplus (defaults to develop)"
         required: false
         default: ""
         type: string
@@ -248,7 +248,7 @@ jobs:
             process.stdout.write(d.head_sha);
           ')"
           echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
-          echo "build run ${ARTIFACT_RUN_ID} head_sha=${HEAD_SHA}"
+          echo "build run ${ARTIFACT_RUN_ID} head_sha=${HEAD_SHA} (workflow repo commit)"
 
       - name: Create read-only source token
         id: source-token
@@ -260,11 +260,11 @@ jobs:
           repositories: gplus
           permission-contents: read
 
-      - name: Checkout private source at build commit
+      - name: Checkout private source at release ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: loulin/gplus
-          ref: ${{ steps.source_run.outputs.head_sha }}
+          ref: ${{ inputs.source_ref || 'develop' }}
           token: ${{ steps.source-token.outputs.token }}
           path: source
           fetch-depth: 1
