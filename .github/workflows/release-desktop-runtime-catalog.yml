@@ -1,0 +1,329 @@
+name: Desktop Runtime Catalog
+
+# 构建或发布 Gplus Bot Desktop 外置高速运行时源（Python 3.13 standalone + PEP 503 静态 wheel 仓库 + catalog）。
+#
+# 为什么放在 public runner 仓库：`release-desktop-runtime-catalog.yml` 在私有仓库里只能从默认分支
+# dispatch，而 staging 发布需要从任意已推送分支/tag 构建同一份不可变制品。这里复用同一套应用脚本
+# （`apps/gplus-bot-desktop/scripts/build-runtime-catalog.mjs` 与 `publish-runtime-catalog.mjs`），
+# 源码仍从私有 `loulin/gplus` 只读检出，构建产物与私有仓库 workflow 完全一致。
+#
+# 两阶段：
+#   mode=build   -> 三个原生 runner 各自构建 ecos cp313 wheel，再在 macOS 汇总为不可变 tar.gz + SHA256SUMS
+#   mode=publish -> 复用 build run 的 artifact，单阶段发布到目标 channel（staging/prod）的七牛存储
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Workflow stage: build (compile + pack artifact) or publish (reuse artifact_run_id)"
+        required: true
+        default: build
+        type: choice
+        options: [build, publish]
+      catalog_version:
+        description: "Immutable runtime catalog version (must match the Desktop built-in version, e.g. 2026.12.1)"
+        required: true
+        default: "2026.12.1"
+        type: string
+      channel:
+        description: "Target channel for publish mode"
+        required: false
+        default: staging
+        type: choice
+        options: [staging, prod]
+      source_ref:
+        description: "build mode: branch, tag or full commit SHA in loulin/gplus (defaults to develop)"
+        required: false
+        default: ""
+        type: string
+      artifact_run_id:
+        description: "Build workflow run ID (required when mode=publish)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Validate and print the upload plan without mutating object storage (publish mode)"
+        required: false
+        default: false
+        type: boolean
+      uv_check:
+        description: "Run real `uv pip compile --python-version 3.13` pre-switch verification (publish mode)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-runtime-catalog-${{ inputs.mode }}-${{ inputs.mode == 'publish' && inputs.channel || inputs.catalog_version }}
+  cancel-in-progress: false
+
+jobs:
+  build-sdist-wheels:
+    if: ${{ inputs.mode == 'build' }}
+    name: Build cp313 wheel (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+          - target: darwin-x64
+            os: macos-15-intel
+          - target: win32-x64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Create read-only source token
+        id: source-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.GPLUS_SOURCE_READER_APP_ID }}
+          private-key: ${{ secrets.GPLUS_SOURCE_READER_PRIVATE_KEY }}
+          owner: loulin
+          repositories: gplus
+          permission-contents: read
+
+      - name: Checkout private source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: loulin/gplus
+          ref: ${{ inputs.source_ref || 'develop' }}
+          token: ${{ steps.source-token.outputs.token }}
+          path: source
+          fetch-depth: 1
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: false
+
+      - name: Build cp313 wheel for ecos on ${{ matrix.target }}
+        shell: bash
+        working-directory: source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          uv python install 3.13.14
+          PY313="$(uv python find 3.13.14)"
+          mkdir -p dist-extra-wheels
+          "$PY313" -m pip install --upgrade pip wheel setuptools
+          "$PY313" -m pip wheel --no-deps --wheel-dir dist-extra-wheels "ecos==2.0.14"
+          ls -la dist-extra-wheels
+
+      - name: Upload extra wheels
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extra-wheels-${{ matrix.target }}
+          path: source/dist-extra-wheels/*.whl
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  assemble-catalog-artifact:
+    if: ${{ inputs.mode == 'build' }}
+    name: Assemble runtime catalog artifact
+    needs: [build-sdist-wheels]
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CATALOG_VERSION: ${{ inputs.catalog_version }}
+    steps:
+      - name: Create read-only source token
+        id: source-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.GPLUS_SOURCE_READER_APP_ID }}
+          private-key: ${{ secrets.GPLUS_SOURCE_READER_PRIVATE_KEY }}
+          owner: loulin
+          repositories: gplus
+          permission-contents: read
+
+      - name: Checkout private source
+        id: source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: loulin/gplus
+          ref: ${{ inputs.source_ref || 'develop' }}
+          token: ${{ steps.source-token.outputs.token }}
+          path: source
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: extra-wheels-*
+          path: tmp/runtime-extra-wheels
+          merge-multiple: true
+
+      - name: Stage runtime catalog and PEP 503 index
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/gplus-bot-desktop/scripts/build-runtime-catalog.mjs \
+            --out-dir ../tmp/desktop-runtime-catalog \
+            --catalog-version "$CATALOG_VERSION" \
+            --extra-wheels-dir ../tmp/runtime-extra-wheels
+
+      - name: Pack immutable catalog tarball and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/runtime-catalog-artifact
+          TARBALL="desktop-runtime-catalog-${CATALOG_VERSION}.tar.gz"
+          tar -czf "tmp/runtime-catalog-artifact/${TARBALL}" -C tmp/desktop-runtime-catalog .
+          (cd tmp/runtime-catalog-artifact && shasum -a 256 "${TARBALL}" > SHA256SUMS)
+          cat tmp/runtime-catalog-artifact/SHA256SUMS
+
+      - name: Upload runtime catalog artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-runtime-catalog-${{ inputs.catalog_version }}
+          path: tmp/runtime-catalog-artifact/*
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  publish-catalog:
+    if: ${{ inputs.mode == 'publish' }}
+    name: Publish runtime catalog (${{ inputs.channel }})
+    environment: ${{ inputs.channel == 'prod' && 'production' || 'staging' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CATALOG_VERSION: ${{ inputs.catalog_version }}
+      CHANNEL: ${{ inputs.channel }}
+      ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      UV_CHECK: ${{ inputs.uv_check }}
+      GH_TOKEN: ${{ github.token }}
+      QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+      QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+    steps:
+      - name: Validate publish inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARTIFACT_RUN_ID" || ! "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::artifact_run_id (numeric build workflow run ID) is required when mode=publish"
+            exit 1
+          fi
+          if [[ -z "$QINIU_ACCESS_KEY" || -z "$QINIU_SECRET_KEY" ]]; then
+            echo "::error::QINIU_ACCESS_KEY/QINIU_SECRET_KEY are required on the $CHANNEL environment"
+            exit 1
+          fi
+
+      - name: Validate build run provenance
+        id: source_run
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${ARTIFACT_RUN_ID}" \
+            -o /tmp/runtime-build-run.json
+          HEAD_SHA="$(node -e '
+            const fs = require("fs");
+            const d = JSON.parse(fs.readFileSync("/tmp/runtime-build-run.json", "utf8"));
+            const errors = [];
+            if (!String(d.path || "").endsWith(".github/workflows/release-desktop-runtime-catalog.yml")) errors.push("workflow=" + d.path);
+            if (d.event !== "workflow_dispatch") errors.push("event=" + d.event);
+            if (d.status !== "completed" || d.conclusion !== "success") errors.push("status=" + d.status + "/" + d.conclusion);
+            if (!/^[0-9a-f]{40}$/.test(String(d.head_sha || ""))) errors.push("head_sha=" + d.head_sha);
+            if (errors.length) { console.error("invalid build run: " + errors.join(", ")); process.exit(1); }
+            process.stdout.write(d.head_sha);
+          ')"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "build run ${ARTIFACT_RUN_ID} head_sha=${HEAD_SHA}"
+
+      - name: Create read-only source token
+        id: source-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.GPLUS_SOURCE_READER_APP_ID }}
+          private-key: ${{ secrets.GPLUS_SOURCE_READER_PRIVATE_KEY }}
+          owner: loulin
+          repositories: gplus
+          permission-contents: read
+
+      - name: Checkout private source at build commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: loulin/gplus
+          ref: ${{ steps.source_run.outputs.head_sha }}
+          token: ${{ steps.source-token.outputs.token }}
+          path: source
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: false
+
+      - name: Download runtime catalog artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-runtime-catalog-${{ inputs.catalog_version }}
+          path: tmp/runtime-catalog-artifact
+          run-id: ${{ inputs.artifact_run_id }}
+
+      - name: Verify artifact SHA256SUMS and extract catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd tmp/runtime-catalog-artifact && shasum -a 256 -c SHA256SUMS)
+          TARBALL="tmp/runtime-catalog-artifact/desktop-runtime-catalog-${CATALOG_VERSION}.tar.gz"
+          if tar -tzf "$TARBALL" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo "::error::catalog artifact contains unsafe path entries"
+            exit 1
+          fi
+          rm -rf tmp/desktop-runtime-catalog
+          mkdir -p tmp/desktop-runtime-catalog
+          tar -xzf "$TARBALL" -C tmp/desktop-runtime-catalog
+
+      - name: Prepare qshell
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          qshell_dir="$RUNNER_TEMP/gplus-qshell-bin"
+          export QSHELL_INSTALL_DIR="$qshell_dir"
+          source scripts/prepare_qshell.sh
+          qiniu_prepare_qshell
+          qshell_path="$(command -v qshell)"
+          test -x "$qshell_path"
+          {
+            printf 'QSHELL_INSTALL_DIR=%s\n' "$qshell_dir"
+            printf 'QSHELL=%s\n' "$qshell_path"
+          } >> "$GITHUB_ENV"
+          printf '%s\n' "$qshell_dir" >> "$GITHUB_PATH"
+
+      - name: Publish runtime catalog to object storage (single-stage)
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          PUBLISH_ARGS=(
+            --source-dir "$GITHUB_WORKSPACE/tmp/desktop-runtime-catalog"
+            --catalog-version "$CATALOG_VERSION"
+            --channel "$CHANNEL"
+          )
+          if [[ "$UV_CHECK" == "true" ]]; then
+            PUBLISH_ARGS+=(--uv-check)
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            PUBLISH_ARGS+=(--dry-run)
+          fi
+          node apps/gplus-bot-desktop/scripts/publish-runtime-catalog.mjs "${PUBLISH_ARGS[@]}"
