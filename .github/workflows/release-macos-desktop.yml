@@ -120,6 +120,14 @@ jobs:
           # revalidates the annotated release identity.
           persist-credentials: true
 
+      - name: Setup modern Bash
+        run: |
+          set -euo pipefail
+          brew install bash
+          brew_prefix="$(brew --prefix)"
+          echo "$brew_prefix/bin" >> "$GITHUB_PATH"
+          "$brew_prefix/bin/bash" --version
+
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -131,15 +139,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --global corepack@0.36.0
-
-      - name: Setup modern Bash
-        run: |
-          set -euo pipefail
-          brew install bash
-          brew_prefix="$(brew --prefix)"
-          echo "$brew_prefix/bin" >> "$GITHUB_PATH"
-          "$brew_prefix/bin/bash" --version
+          corepack_prefix="$RUNNER_TEMP/gplus-corepack"
+          npm install --global --prefix "$corepack_prefix" corepack@0.36.0
+          printf '%s\n' "$corepack_prefix/bin" >> "$GITHUB_PATH"
 
       - name: Prepare locked Hermes source
         if: inputs.application == 'gplus-bot-desktop'
