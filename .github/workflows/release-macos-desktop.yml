@@ -418,7 +418,7 @@ jobs:
             # The release adapter performs Developer ID and notarization before
             # it publishes the production update feed.
             export GPLUS_DESKTOP_MAC_SIGNATURE_VERIFIED=1
-            npm --prefix apps/gplus-bot-desktop run release:local -- \
+            node apps/gplus-bot-desktop/scripts/release-gplus-desktop-local.mjs \
               --tag "$TAG" \
               --target "$TARGET" \
               --provider qiniu
