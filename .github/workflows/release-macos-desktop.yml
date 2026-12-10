@@ -120,12 +120,6 @@ jobs:
           # revalidates the annotated release identity.
           persist-credentials: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24'
-          architecture: ${{ inputs.target == 'mac-arm64' && 'arm64' || 'x64' }}
-
       - name: Setup modern Bash
         run: |
           set -euo pipefail
@@ -133,6 +127,21 @@ jobs:
           brew_prefix="$(brew --prefix)"
           echo "$brew_prefix/bin" >> "$GITHUB_PATH"
           "$brew_prefix/bin/bash" --version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ inputs.application == 'gplus-bot-desktop' && '26' || '24' }}
+          architecture: ${{ inputs.target == 'mac-arm64' && 'arm64' || 'x64' }}
+
+      - name: Prepare Corepack for Hermes
+        if: inputs.application == 'gplus-bot-desktop'
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack_prefix="$RUNNER_TEMP/gplus-corepack"
+          npm install --global --prefix "$corepack_prefix" corepack@0.36.0
+          printf '%s\n' "$corepack_prefix/bin" >> "$GITHUB_PATH"
 
       - name: Prepare locked Hermes source
         if: inputs.application == 'gplus-bot-desktop'
@@ -411,7 +420,7 @@ jobs:
             # The release adapter performs Developer ID and notarization before
             # it publishes the production update feed.
             export GPLUS_DESKTOP_MAC_SIGNATURE_VERIFIED=1
-            npm --prefix apps/gplus-bot-desktop run release:local -- \
+            node apps/gplus-bot-desktop/scripts/release-gplus-desktop-local.mjs \
               --tag "$TAG" \
               --target "$TARGET" \
               --provider qiniu
