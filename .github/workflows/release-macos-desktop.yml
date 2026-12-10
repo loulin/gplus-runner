@@ -418,7 +418,7 @@ jobs:
           if [[ "$APPLICATION" == 'gplus-bot-desktop' ]]; then
             export GPLUS_DESKTOP_CREDENTIALS_ACTIVE=1
             if [[ "$TARGET" == 'mac-x64' ]]; then
-              export NODE_OPTIONS="\${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096"
+              export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=4096"
             fi
             # The release adapter performs Developer ID and notarization before
             # it publishes the production update feed.
