@@ -123,8 +123,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
+          node-version: ${{ inputs.application == 'gplus-bot-desktop' && '26' || '24' }}
           architecture: ${{ inputs.target == 'mac-arm64' && 'arm64' || 'x64' }}
+
+      - name: Prepare Corepack for Hermes
+        if: inputs.application == 'gplus-bot-desktop'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global corepack@0.36.0
 
       - name: Setup modern Bash
         run: |
