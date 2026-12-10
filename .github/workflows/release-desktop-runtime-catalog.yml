@@ -190,12 +190,12 @@ jobs:
           set -euo pipefail
           if [[ "$REUSE_STAGING" == "true" ]]; then
             node apps/gplus-bot-desktop/scripts/build-runtime-catalog.mjs \
-              --out-dir ../tmp/desktop-runtime-catalog \
+              --out-dir tmp/desktop-runtime-catalog \
               --catalog-version "$CATALOG_VERSION" --reuse-staging
             exit
           fi
           node apps/gplus-bot-desktop/scripts/build-runtime-catalog.mjs \
-            --out-dir ../tmp/desktop-runtime-catalog \
+            --out-dir tmp/desktop-runtime-catalog \
             --catalog-version "$CATALOG_VERSION" \
             --extra-wheels-dir ../tmp/runtime-extra-wheels
 
@@ -205,7 +205,7 @@ jobs:
           set -euo pipefail
           mkdir -p tmp/runtime-catalog-artifact
           TARBALL="desktop-runtime-catalog-${CATALOG_VERSION}.tar.gz"
-          tar -czf "tmp/runtime-catalog-artifact/${TARBALL}" -C tmp/desktop-runtime-catalog .
+          tar -czf "tmp/runtime-catalog-artifact/${TARBALL}" -C source/tmp/desktop-runtime-catalog .
           (cd tmp/runtime-catalog-artifact && shasum -a 256 "${TARBALL}" > SHA256SUMS)
           cat tmp/runtime-catalog-artifact/SHA256SUMS
 
