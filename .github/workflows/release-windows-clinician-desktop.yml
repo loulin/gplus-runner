@@ -1,0 +1,382 @@
+name: Windows Clinician Desktop Release
+
+# Gplus Clinician Desktop（Windows x64）人工发布入口。
+# 构建、Certum SimplySign Cloud 签名、NSIS 每用户安装器、annotated Tag 复核、
+# 七牛上传与 Release API 登记全部由源码入口
+# apps/gplus-clinician-app/tool/release/release-windows.sh 完成；workflow 只负责
+# windows-2025 runner、工具链、凭据的临时注入。仅 workflow_dispatch。
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Release profile
+        required: true
+        default: production
+        type: choice
+        options: [staging, production]
+      tag:
+        description: Canonical clinician desktop tag in loulin/gplus (e.g. gplus-clinician-desktop-vX.Y.Z)
+        required: true
+        type: string
+      source_branch:
+        description: Named branch in loulin/gplus whose HEAD is the release tag commit
+        required: true
+        default: master
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-clinician-desktop-${{ inputs.profile }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate tag, profile and source branch
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            staging|production) ;;
+            *) echo "unsupported profile: $PROFILE" >&2; exit 1 ;;
+          esac
+          if [[ "$PROFILE" == 'production' ]]; then
+            [[ "$TAG" =~ ^gplus-clinician-desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+              echo "production tag must be gplus-clinician-desktop-vX.Y.Z: $TAG" >&2; exit 1
+            }
+          else
+            [[ "$TAG" =~ ^gplus-clinician-desktop-v[0-9]+\.[0-9]+\.[0-9]+-staging$ ]] || {
+              echo "staging tag must be gplus-clinician-desktop-vX.Y.Z-staging: $TAG" >&2; exit 1
+            }
+          fi
+          if [[ ! "$SOURCE_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "invalid source_branch: $SOURCE_BRANCH" >&2; exit 1
+          fi
+          echo "release inputs ok: profile=$PROFILE tag=$TAG source_branch=$SOURCE_BRANCH"
+
+  release:
+    name: Build, sign and publish Windows Clinician Desktop
+    needs: validate
+    runs-on: windows-2025
+    environment: ${{ inputs.profile }}
+    timeout-minutes: 300
+    env:
+      CI: 'true'
+      PROFILE: ${{ inputs.profile }}
+      TAG: ${{ inputs.tag }}
+      SOURCE_BRANCH: ${{ inputs.source_branch }}
+      GPLUS_RELEASE_CHANNEL: ${{ inputs.profile }}
+      CREDENTIAL_ENVIRONMENT: ${{ inputs.profile == 'production' && 'prod' || 'staging' }}
+      FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+      GPLUS_CLINICIAN_WINDOWS_CREDENTIALS_ACTIVE: '1'
+    steps:
+      - name: Checkout runner repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create read-only source token
+        id: source-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.GPLUS_SOURCE_READER_APP_ID }}
+          private-key: ${{ secrets.GPLUS_SOURCE_READER_PRIVATE_KEY }}
+          owner: loulin
+          repositories: gplus
+          permission-contents: read
+
+      - name: Checkout private source at release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: loulin/gplus
+          ref: ${{ inputs.source_branch }}
+          token: ${{ steps.source-token.outputs.token }}
+          path: source
+          fetch-depth: 0
+          submodules: false
+          # release-windows.sh / provenance 检查需要已认证的 ls-remote 读取 Tag identity。
+          persist-credentials: true
+
+      - name: Resolve Git Bash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $gitBash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          if (-not (Test-Path -LiteralPath $gitBash -PathType Leaf)) {
+            throw "Git Bash is required on the Windows release host: $gitBash"
+          }
+          Split-Path -Parent $gitBash >> $env:GITHUB_PATH
+          $fingerprint = (& $gitBash -c 'printf "%s" "${MSYSTEM:-none}"' 2>$null | Select-Object -First 1)
+          if ($fingerprint -notmatch '(?i)^(MINGW\d*|MSYS|UCRT64|CLANG64|CLANGARM64|CYGWIN)') {
+            throw "resolved bash is not Git for Windows (MSYSTEM='$fingerprint'): $gitBash"
+          }
+          "GIT_BASH=$gitBash" >> $env:GITHUB_ENV
+          Write-Host "Git Bash: $gitBash (MSYSTEM=$fingerprint)"
+
+      - name: Configure git for release identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config --local core.longpaths true
+
+      - name: Validate release provenance
+        id: provenance
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          branch="$(git symbolic-ref --quiet --short HEAD)"
+          if [[ "$branch" != "$SOURCE_BRANCH" ]]; then
+            echo "checkout is not the named source branch: got '$branch' expected '$SOURCE_BRANCH'" >&2
+            exit 1
+          fi
+          if [[ -n "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)" ]]; then
+            echo "worktree is not clean before release" >&2
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || true)" != 'tag' ]]; then
+            echo "release tag must be an annotated tag created before dispatch: $TAG" >&2
+            exit 1
+          fi
+          tag_object="$(git rev-parse "refs/tags/$TAG")"
+          tag_commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "$tag_commit" != "$head_commit" ]]; then
+            echo "release tag commit does not match checked out HEAD: $tag_commit != $head_commit" >&2
+            exit 1
+          fi
+          remote="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          remote_object="$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}')"
+          remote_commit="$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1}')"
+          if [[ "$remote_object" != "$tag_object" || "$remote_commit" != "$tag_commit" ]]; then
+            echo "remote release tag identity differs from checkout" >&2
+            exit 1
+          fi
+          pubspec_version="$(sed -n 's/^version:[[:space:]]*//p' apps/gplus-clinician-app/pubspec.yaml | tr -d '\r')"
+          if [[ ! "$pubspec_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\+([1-9][0-9]*)$ ]]; then
+            echo "invalid pubspec version: $pubspec_version" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          build_number="${BASH_REMATCH[2]}"
+          expected_suffix=""
+          expected_channel="production"
+          if [[ "$PROFILE" == 'staging' ]]; then
+            expected_suffix="-staging"
+            expected_channel="staging"
+          fi
+          if [[ "$TAG" != "gplus-clinician-desktop-v${version}${expected_suffix}" ]]; then
+            echo "tag $TAG does not match pubspec version $version and profile $PROFILE" >&2
+            exit 1
+          fi
+          message="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG" | tr -d '\r')"
+          for expected in \
+            "Gplus Clinician Desktop ${expected_channel} ${version}+${build_number}" \
+            "Release-Type: desktop" \
+            "App: gplus-clinician-app" \
+            "Channel: ${expected_channel}" \
+            "Targets: mac/universal, windows/x64" \
+            "Source-SHA: ${tag_commit}"; do
+            grep -Fxq "$expected" <<< "$message" || {
+              echo "release tag message is missing expected line: $expected" >&2
+              exit 1
+            }
+          done
+          {
+            printf 'version=%s\n' "$version"
+            printf 'build_number=%s\n' "$build_number"
+            printf 'tag_object=%s\n' "$tag_object"
+            printf 'source_sha=%s\n' "$tag_commit"
+          } >> "$GITHUB_OUTPUT"
+          echo "provenance ok: $TAG -> $tag_commit"
+
+      - name: Setup Node 26
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '26'
+
+      - name: Prepare NSIS installer toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'gplus-nsis-bundle-3.12.tar.gz'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'gplus-nsis-installer'
+          $url = 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%401.2.1/nsis-bundle-3.12.tar.gz'
+          $expectedSha256 = '56997fdefe25e7928a1a68b4583d08b240b66cf660234053b20131a74cc082f4'
+          curl.exe --fail --silent --show-error --location --retry 2 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'could not download the NSIS bundle' }
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+            throw "NSIS bundle checksum mismatch: expected $expectedSha256 got $actualSha256"
+          }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          tar.exe -xzf $archive -C $extractDir
+          if ($LASTEXITCODE -ne 0) { throw 'could not unpack the NSIS bundle' }
+          $nsisRoot = Join-Path $extractDir 'nsis-bundle\windows'
+          $makensis = Join-Path $nsisRoot 'makensis.exe'
+          if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw 'NSIS makensis.exe missing from bundle' }
+          "NSISDIR=$nsisRoot" >> $env:GITHUB_ENV
+          $nsisRoot >> $env:GITHUB_PATH
+          $env:NSISDIR = $nsisRoot
+          & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS makensis.exe is not runnable' }
+          Write-Host "NSIS prepared: $makensis"
+
+      - name: Install jq (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existing = Get-Command jq.exe -ErrorAction SilentlyContinue
+          if (-not $existing) { $existing = Get-Command jq -ErrorAction SilentlyContinue }
+          if ($existing) {
+            Write-Host "jq: $($existing.Source)"
+            exit 0
+          }
+          $version = 'jq-1.7.1'
+          $expectedSha256 = '7451FBBF37FEFFB9BF262BD97C54F0DA558C63F0748E64152DD87B0A07B6D6AB'
+          $url = "https://github.com/jqlang/jq/releases/download/$version/jq-windows-amd64.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP 'gplus-jq-bin'
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $jqPath = Join-Path $installDir 'jq.exe'
+          Invoke-WebRequest -Uri $url -OutFile $jqPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -LiteralPath $jqPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Remove-Item -LiteralPath $jqPath -Force -ErrorAction SilentlyContinue
+            throw "jq checksum mismatch: expected $expectedSha256 got $actualSha256"
+          }
+          $installDir >> $env:GITHUB_PATH
+          & $jqPath --version
+          Write-Host "jq prepared: $jqPath"
+
+      - name: Setup Flutter 3.44.8
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.44.8'
+          cache: false
+
+      - name: Prepare qshell (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existing = Get-Command qshell.exe -ErrorAction SilentlyContinue
+          if (-not $existing) { $existing = Get-Command qshell -ErrorAction SilentlyContinue }
+          if ($existing) {
+            "QSHELL=$($existing.Source)" >> $env:GITHUB_ENV
+            Write-Host "qshell: $($existing.Source)"
+            exit 0
+          }
+          $version = 'v2.17.0'
+          $expectedSha256 = 'AFF57FB6DE775C751A5DA22A869502AB423212B5229FAA0C68250C60BED06AC9'
+          $url = "https://github.com/qiniu/qshell/releases/download/$version/qshell-$version-windows-amd64.zip"
+          $installDir = Join-Path $env:RUNNER_TEMP 'gplus-qshell-bin'
+          $zipPath = Join-Path $env:RUNNER_TEMP "qshell-$version-windows-amd64.zip"
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $actualSha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "qshell checksum mismatch: expected $expectedSha256 got $actualSha256"
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $installDir -Force
+          Remove-Item -LiteralPath $zipPath -Force
+          $qshellExe = Get-ChildItem -LiteralPath $installDir -Recurse -Filter 'qshell.exe' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $qshellExe) { throw 'qshell.exe missing from archive' }
+          (Split-Path -Parent $qshellExe) >> $env:GITHUB_PATH
+          "QSHELL=$qshellExe" >> $env:GITHUB_ENV
+          Write-Host "qshell prepared: $qshellExe"
+
+      - name: Check signing and release credentials are present
+        shell: pwsh
+        env:
+          SIMPLYSIGN_ACCOUNT: ${{ secrets.SIMPLYSIGN_ACCOUNT }}
+          SIMPLYSIGN_TOTP_URI: ${{ secrets.SIMPLYSIGN_TOTP_URI }}
+          SIMPLYSIGN_TOTP_SECRET: ${{ secrets.SIMPLYSIGN_TOTP_SECRET }}
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('SIMPLYSIGN_ACCOUNT', 'SIMPLYSIGN_TOTP_URI', 'SIMPLYSIGN_TOTP_SECRET', 'QINIU_ACCESS_KEY', 'QINIU_SECRET_KEY', 'RELEASE_TOKEN')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ([string]::IsNullOrWhiteSpace($value)) { throw "$name is required" }
+          }
+          Write-Host 'signing and release credential secrets are present'
+
+      - name: Derive Certum signing subject and locate signtool
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publicCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path 'scripts/certum-code-signing-public.pem').Path)
+          if ($publicCert.Thumbprint -ne '3CED6633E1492ADC8CE396489C29A50062B15128') {
+            throw 'Certum public certificate thumbprint mismatch'
+          }
+          $subjectName = $publicCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false).Trim()
+          if ([string]::IsNullOrWhiteSpace($subjectName)) { throw 'Certificate SimpleName subject is empty' }
+          "WIN_CSC_SUBJECT_NAME=$subjectName" >> $env:GITHUB_ENV
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin" -Filter signtool.exe -Recurse -File |
+            Where-Object { $_.Directory.Name -eq 'x64' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'SignTool x64 is missing from Windows Kits' }
+          "GPLUS_DESKTOP_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "GPLUS_WINDOWS_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          $signtool.DirectoryName >> $env:GITHUB_PATH
+          Write-Host "Certum subject and signtool ready: $($signtool.FullName)"
+
+      - name: Build, sign and publish release
+        shell: bash
+        working-directory: source
+        env:
+          SIMPLYSIGN_ACCOUNT: ${{ secrets.SIMPLYSIGN_ACCOUNT }}
+          SIMPLYSIGN_TOTP_URI: ${{ secrets.SIMPLYSIGN_TOTP_URI }}
+          SIMPLYSIGN_TOTP_SECRET: ${{ secrets.SIMPLYSIGN_TOTP_SECRET }}
+          SIMPLYSIGN_TOTP_ALGORITHM: ${{ secrets.SIMPLYSIGN_TOTP_ALGORITHM }}
+          SIMPLYSIGN_TOTP_DIGITS: ${{ secrets.SIMPLYSIGN_TOTP_DIGITS }}
+          SIMPLYSIGN_TOTP_PERIOD: ${{ secrets.SIMPLYSIGN_TOTP_PERIOD }}
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash apps/gplus-clinician-app/tool/release/release-windows.sh publish --channel "$GPLUS_RELEASE_CHANNEL"
+
+      - name: Write release summary
+        if: success()
+        shell: bash
+        env:
+          VERSION: ${{ steps.provenance.outputs.version }}
+          BUILD_NUMBER: ${{ steps.provenance.outputs.build_number }}
+          TAG_OBJECT: ${{ steps.provenance.outputs.tag_object }}
+          SOURCE_SHA: ${{ steps.provenance.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n' '### Windows Clinician Desktop release'
+            printf '\n%s\n' "- Application/profile: gplus-clinician-app / $PROFILE"
+            printf '%s\n' "- Tag: $TAG"
+            printf '%s\n' "- Tag object: $TAG_OBJECT"
+            printf '%s\n' "- Source: $SOURCE_SHA ($SOURCE_BRANCH)"
+            printf '%s\n' "- Version/build: $VERSION+$BUILD_NUMBER"
+            printf '%s\n' '- Result: signed NSIS installer uploaded to Qiniu and registered with Release API'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove source token
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -d source/.git ]]; then
+            git -C source config --local --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+          fi
