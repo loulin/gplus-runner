@@ -77,7 +77,6 @@ jobs:
       SOURCE_BRANCH: ${{ inputs.source_branch }}
       GPLUS_RELEASE_CHANNEL: ${{ inputs.profile }}
       CREDENTIAL_ENVIRONMENT: ${{ inputs.profile == 'production' && 'prod' || 'staging' }}
-      FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
       GPLUS_CLINICIAN_WINDOWS_CREDENTIALS_ACTIVE: '1'
     steps:
       - name: Checkout runner repository
