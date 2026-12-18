@@ -76,7 +76,7 @@ jobs:
       PROFILE: ${{ inputs.profile }}
       TAG: ${{ inputs.tag }}
       SOURCE_BRANCH: ${{ inputs.source_branch }}
-      CHANNEL: ${{ inputs.profile == 'production' && 'production' || 'staging' }}
+      GPLUS_RELEASE_CHANNEL: ${{ inputs.profile }}
     steps:
       - name: Checkout runner repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -311,7 +311,7 @@ jobs:
           : "${QINIU_ACCESS_KEY:?QINIU_ACCESS_KEY is required}"
           : "${QINIU_SECRET_KEY:?QINIU_SECRET_KEY is required}"
           : "${RELEASE_TOKEN:?RELEASE_TOKEN is required}"
-          bash apps/gplus-clinician-app/tool/release/release.sh publish --channel "$CHANNEL"
+          bash apps/gplus-clinician-app/tool/release/release.sh publish --channel "$GPLUS_RELEASE_CHANNEL"
 
       - name: Write release summary
         if: success()
