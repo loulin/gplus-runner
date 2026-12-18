@@ -260,6 +260,23 @@ jobs:
           & $jqPath --version
           Write-Host "jq prepared: $jqPath"
 
+      - name: Ensure unzip is available to Git Bash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $existing = Get-Command unzip.exe -ErrorAction SilentlyContinue
+          if (-not $existing) { $existing = Get-Command unzip -ErrorAction SilentlyContinue }
+          if ($existing) {
+            Write-Host "unzip: $($existing.Source)"
+            Split-Path -Parent $existing.Source >> $env:GITHUB_PATH
+            exit 0
+          }
+          choco install unzip -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco install unzip failed' }
+          $unzip = Join-Path 'C:\ProgramData\chocolatey\bin' 'unzip.exe'
+          if (-not (Test-Path -LiteralPath $unzip)) { throw 'unzip.exe missing after install' }
+          Split-Path -Parent $unzip >> $env:GITHUB_PATH
+          & $unzip -v | Select-Object -First 1
       - name: Setup Flutter 3.44.8
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
