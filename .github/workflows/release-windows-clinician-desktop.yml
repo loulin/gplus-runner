@@ -355,6 +355,9 @@ jobs:
         shell: bash
         working-directory: source
         env:
+          # windows-2025 的 MSVC 14.52 使 C++/WinRT 的 <experimental/coroutine> 触发 STL1011；
+          # 官方给出的暂时抑制宏只作用于本次 cl.exe 调用（不修改 runner 全局配置）。
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS /D_SILENCE_EXPERIMENTAL_GENERATOR_DEPRECATION_WARNINGS /D_SILENCE_EXPERIMENTAL_RESUMABLE_DEPRECATION_WARNINGS
           SIMPLYSIGN_ACCOUNT: ${{ secrets.SIMPLYSIGN_ACCOUNT }}
           SIMPLYSIGN_TOTP_URI: ${{ secrets.SIMPLYSIGN_TOTP_URI }}
           SIMPLYSIGN_TOTP_SECRET: ${{ secrets.SIMPLYSIGN_TOTP_SECRET }}
